@@ -1,0 +1,965 @@
+#!/usr/bin/env python3
+"""
+Enhanced Auto HDMI & External Display Mirror Daemon for Linux (GNOME, X11, wlroots)
+Features:
+  - Smart Hotplug Detection for HDMI & USB-C DisplayPort.
+  - Fixes Intel i915 HPD storm lockups by auto-forcing kernel DRM re-detection.
+  - Auto-mirrors display to common native resolution with zero black screens.
+  - Native Desktop Notifications (notify-send).
+  - Audio Sink Auto-Routing to HDMI/TV speakers (via PipeWire/wpctl).
+  - Mode Switching: Mirror, Extend, External-Only, or Laptop-Only.
+  - Robust Debouncing & Hardware Power Wakeup.
+"""
+
+import sys
+import os
+import glob
+import time
+import argparse
+import subprocess
+import shutil
+from pathlib import Path
+
+# Try loading DBus / GLib for GNOME Wayland
+HAS_DBUS = False
+try:
+    import dbus
+    import dbus.mainloop.glib
+    from gi.repository import GLib
+    HAS_DBUS = True
+except ImportError:
+    pass
+
+LOG_FILE = Path(os.environ.get("XDG_STATE_HOME", Path.home() / ".local" / "state")) / "hdmix.log"
+
+
+def run_command(command, *, timeout=5, check=False):
+    """Run an optional desktop utility without raising on missing commands."""
+    try:
+        return subprocess.run(command, text=True, capture_output=True,
+                              timeout=timeout, check=check)
+    except (FileNotFoundError, OSError, subprocess.SubprocessError):
+        return None
+
+
+def log(msg):
+    timestamp = time.strftime("%Y-%m-%d %H:%M:%S")
+    formatted = f"[{timestamp}] {msg}"
+    print(formatted, flush=True)
+    try:
+        LOG_FILE.parent.mkdir(parents=True, exist_ok=True)
+        with LOG_FILE.open("a", encoding="utf-8") as f:
+            f.write(formatted + "\n")
+    except Exception:
+        pass
+
+
+def notify(title, message, icon="video-display", urgency="normal"):
+    """Send a native Linux desktop notification."""
+    if shutil.which("notify-send"):
+        try:
+            run_command([
+                "notify-send",
+                "-a", "HDMIx",
+                "-u", urgency,
+                "-i", icon,
+                title,
+                message
+            ], check=False, timeout=3)
+        except Exception:
+            pass
+
+
+def get_external_connectors():
+    """Finds all external video connectors (HDMI and DP/USB-C)."""
+    # DRM names vary by kernel/driver (HDMI-A-1, DP-1, DSI-1, USB-C, ...).
+    # Read the class directory instead of assuming a connector type or card number.
+    connectors = []
+    for path in glob.glob("/sys/class/drm/card*-*"):
+        name = os.path.basename(path)
+        if "-" not in name or name.endswith("-writeback"):
+            continue
+        connector = name.split("-", 1)[1]
+        if connector.lower().startswith(("edp", "lvds", "dsi")):
+            continue
+        if os.path.isfile(os.path.join(path, "status")):
+            connectors.append(path)
+    return sorted(set(connectors))
+
+
+def is_internal_connector(name):
+    return str(name).lower().startswith(("edp", "lvds", "dsi"))
+
+
+def force_drm_detect():
+    """Wakes up the GPU DRM ports and resets DPMS."""
+    connectors = get_external_connectors()
+    triggered = []
+    for p in connectors:
+        name = os.path.basename(p)
+        status_file = os.path.join(p, "status")
+        dpms_file = os.path.join(p, "dpms")
+        
+        # 1. Force detection
+        try:
+            with open(status_file, "w") as f:
+                f.write("detect\n")
+            triggered.append(name)
+        except Exception:
+            pass
+
+        # 2. Wake from sleep/DPMS
+        if os.path.exists(dpms_file):
+            try:
+                with open(dpms_file, "w") as f:
+                    f.write("on\n")
+            except Exception:
+                pass
+
+    return triggered
+
+
+def get_kernel_connector_states():
+    connectors = get_external_connectors()
+    res = {}
+    for p in connectors:
+        name = os.path.basename(p)
+        status_file = os.path.join(p, "status")
+        status = "unknown"
+        try:
+            with open(status_file, "r") as f:
+                status = f.read().strip()
+        except Exception:
+            pass
+        res[name] = {"path": p, "status": status}
+    return res
+
+
+def get_mutter_interface():
+    if not HAS_DBUS:
+        return None
+    try:
+        bus = dbus.SessionBus()
+        obj = bus.get_object('org.gnome.Mutter.DisplayConfig', '/org/gnome/Mutter/DisplayConfig')
+        return dbus.Interface(obj, 'org.gnome.Mutter.DisplayConfig')
+    except Exception:
+        return None
+
+
+def get_xrandr_outputs():
+    """Return connected X11 outputs as (name, is_internal), or an empty list."""
+    if not shutil.which("xrandr"):
+        return []
+    result = run_command(["xrandr", "--query"], timeout=3)
+    if not result or result.returncode != 0:
+        return []
+    outputs = []
+    for line in result.stdout.splitlines():
+        fields = line.split()
+        if len(fields) >= 2 and fields[1] == "connected":
+            name = fields[0]
+            internal = is_internal_connector(name)
+            outputs.append((name, internal))
+    return outputs
+
+
+def apply_xrandr_profile(mode):
+    outputs = get_xrandr_outputs()
+    internal = next((name for name, is_internal in outputs if is_internal), None)
+    external = next((name for name, is_internal in outputs if not is_internal), None)
+    if not internal or not external:
+        return False, "xrandr needs both an internal and external display."
+
+    if mode == "mirror":
+        command = ["xrandr", "--output", external, "--auto", "--same-as", internal]
+    elif mode == "extend":
+        command = ["xrandr", "--output", external, "--auto", "--right-of", internal]
+    elif mode == "external":
+        command = ["xrandr", "--output", internal, "--off", "--output", external, "--auto"]
+    elif mode == "internal":
+        command = ["xrandr", "--output", external, "--off", "--output", internal, "--auto"]
+    else:
+        return False, f"Unsupported xrandr mode: {mode}"
+    result = run_command(command, timeout=10)
+    if result and result.returncode == 0:
+        return True, f"{mode.capitalize()}d via xrandr ({external})."
+    detail = result.stderr.strip() if result else "xrandr is unavailable"
+    return False, f"xrandr failed: {detail}"
+
+
+def apply_wlr_randr_profile(mode):
+    """Use wlr-randr where Mutter and X11 are unavailable (wlroots compositors)."""
+    if not shutil.which("wlr-randr"):
+        return False, "wlr-randr is unavailable."
+    result = run_command(["wlr-randr"], timeout=3)
+    if not result or result.returncode != 0:
+        return False, "Could not query wlr-randr outputs."
+    outputs = []
+    current = None
+    for line in result.stdout.splitlines():
+        if line and not line[0].isspace():
+            current = line.split()[0]
+            outputs.append(current)
+    if len(outputs) < 2:
+        return False, "wlr-randr found fewer than two displays."
+    external = next((name for name in outputs if not is_internal_connector(name)), outputs[-1])
+    internal = next((name for name in outputs if name != external and is_internal_connector(name)), outputs[0])
+    if mode == "internal":
+        command = ["wlr-randr", "--output", external, "--off"]
+    elif mode == "external":
+        command = ["wlr-randr", "--output", internal, "--off", "--output", external, "--on"]
+    elif mode == "extend":
+        command = ["wlr-randr", "--output", internal, "--on", "--output", external, "--on", "--right-of", internal]
+    elif mode == "mirror":
+        # wlr-randr supports positioning but not a universal clone flag; matching
+        # positions is the portable best effort across wlroots compositors.
+        command = ["wlr-randr", "--output", internal, "--on", "--output", external, "--on", "--pos", "0,0"]
+    else:
+        return False, f"Unsupported wlr-randr mode: {mode}"
+    result = run_command(command, timeout=10)
+    if result and result.returncode == 0:
+        return True, f"{mode.capitalize()}d via wlr-randr ({external})."
+    return False, f"wlr-randr failed: {result.stderr.strip() if result else 'command unavailable'}"
+
+
+def find_best_mirror_mode(monitors):
+    """Calculates highest common resolution between connected monitors."""
+    mon_res = []
+    for m in monitors:
+        conn = str(m[0][0])
+        modes = m[1]
+        res_map = {}
+        for mode in modes:
+            m_id = str(mode[0])
+            w = int(mode[1])
+            h = int(mode[2])
+            freq = float(mode[3])
+            res = (w, h)
+            if res not in res_map or freq > res_map[res]["freq"]:
+                res_map[res] = {"id": m_id, "freq": freq}
+        mon_res.append((conn, res_map))
+
+    if not mon_res:
+        return None, []
+
+    common_resolutions = set(mon_res[0][1].keys())
+    for _, res_map in mon_res[1:]:
+        common_resolutions.intersection_update(res_map.keys())
+
+    if common_resolutions:
+        best_res = sorted(list(common_resolutions), key=lambda r: r[0] * r[1], reverse=True)[0]
+    else:
+        best_res = (1920, 1080)
+
+    result_modes = []
+    for conn, res_map in mon_res:
+        if best_res in res_map:
+            result_modes.append((conn, res_map[best_res]["id"]))
+        else:
+            result_modes.append((conn, list(res_map.values())[0]["id"]))
+
+    return best_res, result_modes
+
+
+def is_currently_mirrored(logical_monitors):
+    if len(logical_monitors) == 1:
+        mon_specs = logical_monitors[0][5]
+        if len(mon_specs) > 1:
+            return True
+    return False
+
+
+def switch_audio_to_hdmi():
+    """Switches default PipeWire audio sink to HDMI if available."""
+    if not shutil.which("wpctl"):
+        return False, "wpctl is unavailable."
+    try:
+        result = run_command(["wpctl", "status"], timeout=3)
+        if not result or result.returncode != 0:
+            return False, "Could not query PipeWire sinks."
+        out = result.stdout
+        # Look for HDMI sink ID
+        lines = out.split("\n")
+        in_sinks = False
+        hdmi_sink_id = None
+        for line in lines:
+            if "Sinks:" in line:
+                in_sinks = True
+                continue
+            if in_sinks:
+                if "Sources:" in line or "Devices:" in line:
+                    break
+                if "HDMI" in line:
+                    parts = line.replace("*", "").strip().split(".")
+                    if len(parts) > 1 and parts[0].strip().isdigit():
+                        hdmi_sink_id = int(parts[0].strip())
+                        break
+
+        if hdmi_sink_id is not None:
+            result = run_command(["wpctl", "set-default", str(hdmi_sink_id)], timeout=3)
+            if result and result.returncode == 0:
+                message = f"Switched default audio sink to HDMI (ID {hdmi_sink_id})."
+                log(message)
+                return True, message
+            return False, "PipeWire rejected the HDMI sink."
+        return False, "No HDMI audio sink is available."
+    except Exception as e:
+        log(f"Audio switch error: {e}")
+        return False, f"Audio switch error: {e}"
+
+
+def apply_display_profile(mode="mirror"):
+    """
+    Applies display layout:
+      - 'mirror': clones all displays to identical resolution
+      - 'extend': joins displays side-by-side
+      - 'external': turns off internal screen, uses external only
+    """
+    iface = get_mutter_interface()
+    
+    # GNOME Wayland Path
+    if iface:
+        try:
+            serial, monitors, logical_monitors, properties = iface.GetCurrentState()
+            
+            if len(monitors) <= 1:
+                return False, "Only 1 monitor detected."
+
+            ext_names = [str(m[0][0]) for m in monitors if not is_internal_connector(m[0][0])]
+            ext_label = ext_names[0] if ext_names else "External Monitor"
+
+            if mode == "internal":
+                internal = [m for m in monitors if is_internal_connector(m[0][0])]
+                if not internal:
+                    return False, "No built-in display was detected."
+                m = internal[0]
+                conn = str(m[0][0])
+                mode_id = str(m[1][0][0])
+                m_struct = dbus.Array([dbus.Struct(
+                    (dbus.String(conn), dbus.String(mode_id), dbus.Dictionary({}, signature='sv')),
+                    signature='(ssa{sv})')], signature='(ssa{sv})')
+                logical_mon = dbus.Struct(
+                    (dbus.Int32(0), dbus.Int32(0), dbus.Double(1.0), dbus.UInt32(0), dbus.Boolean(True), m_struct),
+                    signature='(iiduba(ssa{sv}))')
+                iface.ApplyMonitorsConfig(
+                    dbus.UInt32(serial), dbus.UInt32(1), dbus.Array([logical_mon], signature='(iiduba(ssa{sv}))'),
+                    dbus.Dictionary({}, signature='sv'))
+                notify("Laptop Display Only", "Using the built-in display.")
+                return True, "Switched to laptop display only."
+
+            if mode == "mirror":
+                if is_currently_mirrored(logical_monitors):
+                    return True, "Displays are already mirrored."
+
+                best_res, modes = find_best_mirror_mode(monitors)
+                m_list = dbus.Array([
+                    dbus.Struct((dbus.String(conn), dbus.String(mid), dbus.Dictionary({}, signature='sv')),
+                                signature='(ssa{sv})')
+                    for conn, mid in modes
+                ], signature='(ssa{sv})')
+
+                logical_mon = dbus.Struct(
+                    (dbus.Int32(0), dbus.Int32(0), dbus.Double(1.0), dbus.UInt32(0), dbus.Boolean(True), m_list),
+                    signature='(iiduba(ssa{sv}))'
+                )
+                logicals = dbus.Array([logical_mon], signature='(iiduba(ssa{sv}))')
+                props = dbus.Dictionary({}, signature='sv')
+
+                try:
+                    iface.ApplyMonitorsConfig(dbus.UInt32(serial), dbus.UInt32(1), logicals, props)
+                except dbus.DBusException:
+                    iface.ApplyMonitorsConfig(dbus.UInt32(serial), dbus.UInt32(2), logicals, props)
+
+                switch_audio_to_hdmi()
+                notify("HDMI Mirror Active", f"Mirroring screen to {ext_label} ({best_res[0]}x{best_res[1]})")
+                return True, f"Mirrored at {best_res[0]}x{best_res[1]}!"
+
+            elif mode == "extend":
+                # Layout monitors side by side
+                current_x = 0
+                logicals_list = []
+                for m in monitors:
+                    conn = str(m[0][0])
+                    mode_id = str(m[1][0][0])
+                    w = int(m[1][0][1])
+                    m_struct = dbus.Array([
+                        dbus.Struct((dbus.String(conn), dbus.String(mode_id), dbus.Dictionary({}, signature='sv')),
+                                    signature='(ssa{sv})')
+                    ], signature='(ssa{sv})')
+                    lm = dbus.Struct(
+                        (dbus.Int32(current_x), dbus.Int32(0), dbus.Double(1.0), dbus.UInt32(0), dbus.Boolean(current_x == 0), m_struct),
+                        signature='(iiduba(ssa{sv}))'
+                    )
+                    logicals_list.append(lm)
+                    current_x += w
+
+                logicals = dbus.Array(logicals_list, signature='(iiduba(ssa{sv}))')
+                iface.ApplyMonitorsConfig(dbus.UInt32(serial), dbus.UInt32(1), logicals, dbus.Dictionary({}, signature='sv'))
+                notify("Displays Extended", f"Joined internal display and {ext_label}")
+                return True, "Extended desktop applied."
+
+            elif mode == "external":
+                # External screen only
+                external = [m for m in monitors if not is_internal_connector(m[0][0])]
+                if not external:
+                    return False, "No external display was detected."
+                ext_mon = external[0]
+                conn = str(ext_mon[0][0])
+                mode_id = str(ext_mon[1][0][0])
+                m_struct = dbus.Array([
+                    dbus.Struct((dbus.String(conn), dbus.String(mode_id), dbus.Dictionary({}, signature='sv')),
+                                signature='(ssa{sv})')
+                ], signature='(ssa{sv})')
+                lm = dbus.Struct(
+                    (dbus.Int32(0), dbus.Int32(0), dbus.Double(1.0), dbus.UInt32(0), dbus.Boolean(True), m_struct),
+                    signature='(iiduba(ssa{sv}))'
+                )
+                logicals = dbus.Array([lm], signature='(iiduba(ssa{sv}))')
+                iface.ApplyMonitorsConfig(dbus.UInt32(serial), dbus.UInt32(1), logicals, dbus.Dictionary({}, signature='sv'))
+                switch_audio_to_hdmi()
+                notify("External Screen Only", f"Displaying exclusively on {ext_label}")
+                return True, "Switched to external screen only."
+
+        except Exception as e:
+            return False, f"GNOME configuration failed: {e}"
+
+    # Portable non-GNOME backends, in order of best environment match.
+    ok, message = apply_xrandr_profile(mode)
+    if ok or "needs both" not in message:
+        return ok, message
+    ok, message = apply_wlr_randr_profile(mode)
+    if ok or "unavailable" not in message and "fewer" not in message:
+        return ok, message
+    return False, "Could not apply profile: no supported display backend was found."
+
+
+def toggle_display_mode():
+    """Cycles through modes: Mirror -> Extend -> External-Only."""
+    iface = get_mutter_interface()
+    if not iface:
+        return False, "DBus interface unavailable."
+    try:
+        serial, monitors, logical_monitors, props = iface.GetCurrentState()
+        if len(monitors) <= 1:
+            return False, "Only 1 display connected."
+        if is_currently_mirrored(logical_monitors):
+            return apply_display_profile("extend")
+        elif len(logical_monitors) > 1:
+            return apply_display_profile("external")
+        else:
+            return apply_display_profile("mirror")
+    except Exception as e:
+        return False, str(e)
+
+
+def print_status():
+    print("==================================================")
+
+
+def print_check():
+    """Print the optional tools available in the current user session."""
+    session = os.environ.get("XDG_SESSION_TYPE", "unknown")
+    print(f"Session: {session}")
+    print(f"Wayland: {'yes' if os.environ.get('WAYLAND_DISPLAY') else 'no'}")
+    print(f"X11: {'yes' if os.environ.get('DISPLAY') else 'no'}")
+    for command in ("xrandr", "wlr-randr", "wpctl", "notify-send"):
+        print(f"{command}: {'installed' if shutil.which(command) else 'missing'}")
+    print(f"GNOME DBus bindings: {'available' if HAS_DBUS else 'missing'}")
+    print(f"PySide6: { _pyside6_available() }")
+
+
+def _pyside6_available():
+    try:
+        import PySide6  # noqa: F401
+        return "available"
+    except ImportError:
+        return "missing"
+    print("      🚀 Enhanced Display Diagnostics Status     ")
+    print("==================================================")
+    states = get_kernel_connector_states()
+    for name, info in states.items():
+        symbol = "🟢" if info['status'] == "connected" else "⚪"
+        print(f" {symbol} Port: {name.ljust(16)} Status: {info['status']}")
+        print(f"    Path: {info['path']}")
+
+    iface = get_mutter_interface()
+    if iface:
+        try:
+            serial, monitors, logical_monitors, properties = iface.GetCurrentState()
+            print("\n🖥️  GNOME Mutter Displays:")
+            print(f"   Active Monitors: {len(monitors)}")
+            for m in monitors:
+                spec = m[0]
+                primary = " (Primary)" if len(m) > 2 and m[2].get('is-builtin', False) else ""
+                print(f"    • {spec[0]}: {spec[1]} {spec[2]}{primary}")
+            
+            mirrored = is_currently_mirrored(logical_monitors)
+            mode_str = "MIRRORED (Cloned)" if mirrored else ("EXTENDED" if len(logical_monitors) > 1 else "SINGLE")
+            print(f"\n   Current Display Mode: 👉 {mode_str}")
+        except Exception as e:
+            print(f"   Error querying GNOME: {e}")
+    else:
+        print("\n⚠️  GNOME Mutter DBus not reachable.")
+    print("==================================================")
+
+
+def daemon_loop():
+    if not HAS_DBUS:
+        # A polling daemon still works on minimal desktops and non-GNOME
+        # sessions. It intentionally avoids requiring a desktop bus.
+        log("Starting portable polling daemon (GNOME DBus is unavailable).")
+        last_connected = False
+        try:
+            while True:
+                states = get_kernel_connector_states()
+                connected = any(info["status"] == "connected" for info in states.values())
+                if connected and not last_connected:
+                    log("Display connected! Auto-applying Mirror mode...")
+                    time.sleep(0.5)
+                    force_drm_detect()
+                    ok, msg = apply_display_profile("mirror")
+                    log(f"Auto-mirror result: {msg}")
+                elif not connected and last_connected:
+                    log("External display disconnected.")
+                    notify("HDMI Disconnected", "Restored laptop built-in screen.")
+                last_connected = connected
+                time.sleep(3)
+        except KeyboardInterrupt:
+            log("Daemon shutdown requested.")
+        return
+
+    dbus.mainloop.glib.DBusGMainLoop(set_as_default=True)
+    bus = dbus.SessionBus()
+    log("Auto-HDMI Daemon initialized. Listening for hotplug events...")
+
+    last_connected = False
+    cooldown_until = 0
+
+    def handle_change():
+        nonlocal last_connected, cooldown_until
+        now = time.time()
+        if now < cooldown_until:
+            return
+
+        # Check connector states
+        states = get_kernel_connector_states()
+        connected = any(info["status"] == "connected" for info in states.values())
+
+        if connected and not last_connected:
+            log("Display connected! Auto-applying Mirror mode...")
+            cooldown_until = now + 3.0
+            time.sleep(0.5)
+            force_drm_detect()
+            ok, msg = apply_display_profile("mirror")
+            log(f"Auto-mirror result: {msg}")
+        elif not connected and last_connected:
+            log("External display disconnected.")
+            notify("HDMI Disconnected", "Restored laptop built-in screen.", icon="video-display")
+            cooldown_until = now + 2.0
+
+        last_connected = connected
+
+    def on_monitors_changed():
+        handle_change()
+
+    bus.add_signal_receiver(
+        on_monitors_changed,
+        signal_name='MonitorsChanged',
+        dbus_interface='org.gnome.Mutter.DisplayConfig'
+    )
+
+    def background_poll():
+        # Avoid writing DRM sysfs on every heartbeat; re-detect only on connect
+        # transitions or when explicitly requested with --fix.
+        handle_change()
+        return True
+
+    # Polling heartbeat every 3 seconds
+    GLib.timeout_add_seconds(3, background_poll)
+
+    loop = GLib.MainLoop()
+    try:
+        loop.run()
+    except KeyboardInterrupt:
+        log("Daemon shutdown requested.")
+
+
+# ----------------------------------------------------------------------
+# PySide6 GUI Control Panel
+# ----------------------------------------------------------------------
+GUI_STYLESHEET = """
+QMainWindow {
+    background-color: #1e1e2e;
+    color: #cdd6f4;
+}
+QWidget {
+    font-family: "Inter", "Ubuntu", "Segoe UI", sans-serif;
+    font-size: 13px;
+    color: #cdd6f4;
+}
+#HeaderFrame {
+    background-color: #181825;
+    border-bottom: 1px solid #313244;
+    padding: 16px 20px;
+}
+#TitleLabel {
+    font-size: 20px;
+    font-weight: bold;
+    color: #fab387;
+}
+#SubtitleLabel {
+    font-size: 12px;
+    color: #a6adc8;
+}
+#CardFrame {
+    background-color: #181825;
+    border: 1px solid #313244;
+    border-radius: 10px;
+    padding: 16px;
+}
+#CardTitle {
+    font-size: 14px;
+    font-weight: bold;
+    color: #cba6f7;
+    margin-bottom: 8px;
+}
+#ActionBtn {
+    background-color: #313244;
+    color: #cdd6f4;
+    border: 1px solid #45475a;
+    border-radius: 8px;
+    padding: 12px 16px;
+    font-size: 13px;
+    font-weight: bold;
+    text-align: left;
+}
+#ActionBtn:hover {
+    background-color: #45475a;
+    border-color: #fab387;
+}
+#ActionBtn:pressed {
+    background-color: #585b70;
+}
+#PrimaryBtn {
+    background-color: #e06c75;
+    color: #11111b;
+    border: none;
+    border-radius: 8px;
+    padding: 12px 16px;
+    font-size: 13px;
+    font-weight: bold;
+}
+#PrimaryBtn:hover {
+    background-color: #fab387;
+}
+#StatusBadge {
+    background-color: #313244;
+    border-radius: 6px;
+    padding: 4px 10px;
+    font-weight: bold;
+}
+QTextEdit {
+    background-color: #11111b;
+    border: 1px solid #313244;
+    border-radius: 8px;
+    color: #a6adc8;
+    font-family: "Fira Code", "Ubuntu Mono", monospace;
+    font-size: 12px;
+    padding: 8px;
+}
+"""
+
+
+def run_gui():
+    from PySide6.QtCore import Qt, QTimer
+    from PySide6.QtGui import QIcon
+    from PySide6.QtWidgets import (
+        QApplication, QMainWindow, QWidget, QVBoxLayout, QHBoxLayout,
+        QLabel, QPushButton, QFrame, QTextEdit, QGridLayout, QScrollArea
+    )
+
+    class HDMIxWindow(QMainWindow):
+        def __init__(self):
+            super().__init__()
+            self.setWindowTitle("HDMIx Display Manager")
+            self.resize(800, 680)
+            self.setMinimumSize(700, 550)
+
+            icon_theme = QIcon.fromTheme("video-display")
+            if not icon_theme.isNull():
+                self.setWindowIcon(icon_theme)
+
+            self.init_ui()
+            self.refresh_diagnostics()
+
+            # Live polling timer every 3s
+            self.timer = QTimer(self)
+            self.timer.timeout.connect(self.refresh_diagnostics)
+            self.timer.start(3000)
+
+        def init_ui(self):
+            central = QWidget()
+            self.setCentralWidget(central)
+            main_layout = QVBoxLayout(central)
+            main_layout.setContentsMargins(0, 0, 0, 0)
+            main_layout.setSpacing(0)
+
+            # 1. Header Frame
+            header_frame = QFrame()
+            header_frame.setObjectName("HeaderFrame")
+            header_layout = QHBoxLayout(header_frame)
+            header_layout.setContentsMargins(20, 14, 20, 14)
+
+            title_vbox = QVBoxLayout()
+            title_lbl = QLabel("🖥️ HDMIx Display Manager")
+            title_lbl.setObjectName("TitleLabel")
+            sub_lbl = QLabel("Auto-detect external HDMI/DP monitors, toggle mirror/extend modes, and fix black screens")
+            sub_lbl.setObjectName("SubtitleLabel")
+            title_vbox.addWidget(title_lbl)
+            title_vbox.addWidget(sub_lbl)
+            header_layout.addLayout(title_vbox)
+
+            header_layout.addStretch()
+
+            self.badge_mode = QLabel("SINGLE DISPLAY")
+            self.badge_mode.setObjectName("StatusBadge")
+            self.badge_mode.setStyleSheet("background-color: #313244; color: #fab387; padding: 6px 12px; border-radius: 6px; font-weight: bold;")
+            header_layout.addWidget(self.badge_mode)
+
+            main_layout.addWidget(header_frame)
+
+            # Scroll Area for Content
+            scroll = QScrollArea()
+            scroll.setWidgetResizable(True)
+            scroll.setFrameShape(QFrame.NoFrame)
+            content_widget = QWidget()
+            content_layout = QVBoxLayout(content_widget)
+            content_layout.setContentsMargins(20, 16, 20, 16)
+            content_layout.setSpacing(16)
+
+            # 2. Status & Hardware Ports Card
+            status_card = QFrame()
+            status_card.setObjectName("CardFrame")
+            status_layout = QVBoxLayout(status_card)
+
+            status_header = QHBoxLayout()
+            card_title = QLabel("Hardware Connectors & Active Monitors")
+            card_title.setObjectName("CardTitle")
+            status_header.addWidget(card_title)
+            status_header.addStretch()
+
+            btn_rescan = QPushButton("🔄 Rescan Hardware")
+            btn_rescan.setStyleSheet("background-color: #313244; padding: 4px 10px; border-radius: 6px;")
+            btn_rescan.clicked.connect(self.on_force_detect)
+            status_header.addWidget(btn_rescan)
+            status_layout.addLayout(status_header)
+
+            self.lbl_monitors = QLabel("Scanning display hardware...")
+            self.lbl_monitors.setStyleSheet("color: #cdd6f4; font-size: 13px; line-height: 1.4;")
+            status_layout.addWidget(self.lbl_monitors)
+
+            content_layout.addWidget(status_card)
+
+            # 3. Quick Action Controls Grid
+            actions_card = QFrame()
+            actions_card.setObjectName("CardFrame")
+            actions_layout = QVBoxLayout(actions_card)
+
+            act_title = QLabel("Display Mode Controls")
+            act_title.setObjectName("CardTitle")
+            actions_layout.addWidget(act_title)
+
+            grid = QGridLayout()
+            grid.setSpacing(12)
+
+            btn_mirror = QPushButton("🔄 Mirror Screens (Clone)\nDuplicate screen with matching resolution")
+            btn_mirror.setObjectName("ActionBtn")
+            btn_mirror.clicked.connect(lambda: self.on_action("mirror"))
+            grid.addWidget(btn_mirror, 0, 0)
+
+            btn_extend = QPushButton("🖥️🖥️ Extend Desktop\nJoin internal & external screens side-by-side")
+            btn_extend.setObjectName("ActionBtn")
+            btn_extend.clicked.connect(lambda: self.on_action("extend"))
+            grid.addWidget(btn_extend, 0, 1)
+
+            btn_external = QPushButton("📺 External Display Only\nUse TV/Projector only, turn off laptop screen")
+            btn_external.setObjectName("ActionBtn")
+            btn_external.clicked.connect(lambda: self.on_action("external"))
+            grid.addWidget(btn_external, 1, 0)
+
+            btn_internal = QPushButton("💻 Laptop Display Only\nTurn off external screen, keep internal LCD")
+            btn_internal.setObjectName("ActionBtn")
+            btn_internal.clicked.connect(lambda: self.on_action("internal"))
+            grid.addWidget(btn_internal, 1, 1)
+
+            btn_audio = QPushButton("🔊 Route Audio to HDMI / TV\nSwitch PipeWire default sound sink to HDMI")
+            btn_audio.setObjectName("ActionBtn")
+            btn_audio.clicked.connect(self.on_switch_audio)
+            grid.addWidget(btn_audio, 2, 0)
+
+            btn_fix = QPushButton("⚡ Fix Black Screen & Wake GPU\nForce DRM detect & reset DPMS state")
+            btn_fix.setObjectName("ActionBtn")
+            btn_fix.clicked.connect(self.on_force_detect)
+            grid.addWidget(btn_fix, 2, 1)
+
+            actions_layout.addLayout(grid)
+            content_layout.addWidget(actions_card)
+
+            # 4. Activity Log Console
+            log_card = QFrame()
+            log_card.setObjectName("CardFrame")
+            log_layout = QVBoxLayout(log_card)
+
+            log_title = QLabel("Activity & Event Log")
+            log_title.setObjectName("CardTitle")
+            log_layout.addWidget(log_title)
+
+            self.console = QTextEdit()
+            self.console.setReadOnly(True)
+            self.console.setFixedHeight(140)
+            log_layout.addWidget(self.console)
+
+            content_layout.addWidget(log_card)
+
+            scroll.setWidget(content_widget)
+            main_layout.addWidget(scroll)
+
+            self.log_message("HDMIx Display Manager GUI Ready.")
+
+        def log_message(self, text):
+            ts = time.strftime("%H:%M:%S")
+            self.console.append(f"[{ts}] {text}")
+
+        def refresh_diagnostics(self):
+            states = get_kernel_connector_states()
+            conn_lines = []
+            for name, info in states.items():
+                status_str = info['status'].upper()
+                if status_str == "CONNECTED":
+                    conn_lines.append(f"🟢 <b style='color:#a6e3a1;'>{name}</b>: Connected")
+                else:
+                    conn_lines.append(f"⚪ <span style='color:#6c7086;'>{name}</span>: Disconnected")
+
+            mutter_info = []
+            display_mode = "SINGLE"
+            iface = get_mutter_interface()
+            if iface:
+                try:
+                    serial, monitors, logical_monitors, properties = iface.GetCurrentState()
+                    for m in monitors:
+                        spec = m[0]
+                        primary = " [Built-in/Primary]" if len(m) > 2 and m[2].get('is-builtin', False) else ""
+                        mutter_info.append(f"• <b>{spec[0]}</b> ({spec[1]} {spec[2]}){primary}")
+                    
+                    if is_currently_mirrored(logical_monitors):
+                        display_mode = "MIRRORED (CLONED)"
+                    elif len(logical_monitors) > 1:
+                        display_mode = "EXTENDED"
+                    elif len(monitors) > 1:
+                        display_mode = "EXTERNAL ONLY"
+                    else:
+                        display_mode = "SINGLE DISPLAY"
+                except Exception:
+                    pass
+
+            self.badge_mode.setText(display_mode)
+            if "MIRRORED" in display_mode:
+                self.badge_mode.setStyleSheet("background-color: #a6e3a1; color: #11111b; padding: 6px 12px; border-radius: 6px; font-weight: bold;")
+            elif "EXTENDED" in display_mode:
+                self.badge_mode.setStyleSheet("background-color: #89b4fa; color: #11111b; padding: 6px 12px; border-radius: 6px; font-weight: bold;")
+            else:
+                self.badge_mode.setStyleSheet("background-color: #313244; color: #fab387; padding: 6px 12px; border-radius: 6px; font-weight: bold;")
+
+            out_html = "<b>Kernel Connectors:</b> " + " &nbsp;|&nbsp; ".join(conn_lines)
+            if mutter_info:
+                out_html += "<br/><br/><b>Active GNOME Displays (" + str(len(mutter_info)) + "):</b><br/>" + "<br/>".join(mutter_info)
+
+            self.lbl_monitors.setText(out_html)
+
+        def on_action(self, mode):
+            force_drm_detect()
+            ok, msg = apply_display_profile(mode)
+            self.log_message(f"Action '{mode}': {msg}")
+            self.refresh_diagnostics()
+
+        def on_switch_audio(self):
+            ok, msg = switch_audio_to_hdmi()
+            self.log_message(f"Audio Switch: {msg}")
+
+        def on_force_detect(self):
+            triggered = force_drm_detect()
+            self.log_message(f"Woke up GPU DRM ports: {', '.join(triggered) if triggered else 'Checked'}")
+            self.refresh_diagnostics()
+
+    app = QApplication(sys.argv)
+    app.setStyleSheet(GUI_STYLESHEET)
+    window = HDMIxWindow()
+    window.show()
+    sys.exit(app.exec())
+
+
+def main():
+    parser = argparse.ArgumentParser(description="Cross-desktop Linux display manager")
+    parser.add_argument("--version", action="version", version="HDMIx 1.0")
+    actions = parser.add_mutually_exclusive_group()
+    actions.add_argument("--gui", action="store_true", help="Launch the graphical control panel")
+    actions.add_argument("--status", action="store_true", help="Show display diagnostics")
+    actions.add_argument("--check", action="store_true", help="Check session and optional backend tools")
+    actions.add_argument("--fix", action="store_true", help="Force detection and mirror immediately")
+    actions.add_argument("--mirror", action="store_true", help="Set mirror mode")
+    actions.add_argument("--extend", action="store_true", help="Set extended desktop mode")
+    actions.add_argument("--external-only", action="store_true", help="Use external display only")
+    actions.add_argument("--internal-only", action="store_true", help="Use the laptop display only")
+    actions.add_argument("--audio", action="store_true", help="Switch the default audio sink to HDMI")
+    actions.add_argument("--toggle", action="store_true", help="Cycle mirror, extend, and external-only modes")
+    actions.add_argument("--daemon", action="store_true", help="Run the automatic hot-plug monitor")
+
+    args = parser.parse_args()
+
+    if args.status:
+        print_status()
+    elif args.check:
+        print_check()
+    elif args.daemon:
+        daemon_loop()
+    elif args.extend:
+        force_drm_detect()
+        ok, msg = apply_display_profile("extend")
+        print(msg)
+        return 0 if ok else 1
+    elif args.external_only:
+        force_drm_detect()
+        ok, msg = apply_display_profile("external")
+        print(msg)
+        return 0 if ok else 1
+    elif args.internal_only:
+        force_drm_detect()
+        ok, msg = apply_display_profile("internal")
+        print(msg)
+        return 0 if ok else 1
+    elif args.audio:
+        ok, msg = switch_audio_to_hdmi()
+        print(msg)
+        return 0 if ok else 1
+    elif args.toggle:
+        force_drm_detect()
+        ok, msg = toggle_display_mode()
+        print(msg)
+        return 0 if ok else 1
+    elif args.mirror or args.fix:
+        force_drm_detect()
+        time.sleep(0.5)
+        ok, msg = apply_display_profile("mirror")
+        print(msg)
+        return 0 if ok else 1
+    elif args.gui or len(sys.argv) == 1:
+        run_gui()
+    else:
+        run_gui()
+
+
+if __name__ == "__main__":
+    try:
+        sys.exit(main() or 0)
+    except BrokenPipeError:
+        sys.exit(1)

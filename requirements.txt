@@ -1,0 +1,5 @@
+# HDMIx Python dependencies.
+# Linux desktop utilities and optional desktop bindings are documented in README.md
+# because they are normally installed through the distribution package manager.
+PySide6>=6.5,<7
+
